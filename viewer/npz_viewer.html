@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>SMPL-H Motion Viewer (DirtyMoCap npz)</title>
+<style>
+  :root{--ink:#794f27;--body:#725d42;--muted:#8a7b66;--bg:#f8f8f0;--panel:#fffdf7;--line:#e4dccd;--accent:#19c8b9;}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 system-ui,'Noto Sans SC',sans-serif;color:var(--body);background:var(--bg);
+       display:grid;grid-template-rows:auto 1fr auto;height:100vh}
+  header,footer{background:var(--panel);border-block:1px solid var(--line);padding:8px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  h1{font-size:14px;margin:0;color:var(--ink)}
+  main{display:grid;grid-template-columns:1fr 260px;min-height:0}
+  #stage{position:relative;min-width:0}
+  #stage canvas{display:block;width:100%;height:100%}
+  aside{border-left:1px solid var(--line);background:var(--panel);padding:10px;overflow:auto;font-size:13px}
+  section{margin-bottom:14px}
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
+  input[type=text]{flex:1;min-width:220px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--body)}
+  select,button{padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);cursor:pointer}
+  button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  label{display:flex;gap:6px;align-items:center;margin:3px 0}
+  input[type=range]{width:100%}
+  #status{color:var(--muted)}
+  #point{white-space:pre;font:12px ui-monospace,monospace;color:var(--muted);min-height:3.6em}
+  #time{font-variant-numeric:tabular-nums;min-width:9em}
+  input[type=range].timeline{flex:1}
+  .err{color:#c0392b}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "/pipeline-viewer/vendor/three/build/three.module.js",
+  "three/addons/": "/pipeline-viewer/vendor/three/jsm/",
+  "fflate": "/pipeline-viewer/vendor/three/jsm/libs/fflate.module.js"
+} }
+</script>
+</head>
+<body>
+<header>
+  <h1>SMPL-H Motion Viewer</h1>
+  <select id="files"></select>
+  <input id="path" type="text" placeholder="绝对路径 .npz（也可用上方下拉）">
+  <button id="load">加载</button>
+  <span id="status"></span>
+</header>
+
+<main>
+  <div id="stage"></div>
+  <aside>
+    <section><h2>Layers</h2><div id="layers"></div></section>
+    <section><h2>Appearance</h2>
+      <label>Mesh opacity <input id="opacity" type="range" min="0.1" max="1" step="0.05" value="0.8"></label>
+      <label>Point size <input id="psize" type="range" min="0.4" max="3" step="0.1" value="1"></label>
+      <label><input id="xray" type="checkbox" checked> X-ray points</label>
+    </section>
+    <section><h2>View</h2>
+      <button data-view="fit">Fit</button><button data-view="front">Front</button>
+      <button data-view="side">Side</button><button data-view="top">Top</button>
+      <label><input id="follow" type="checkbox"> Follow body</label>
+      <label>Up axis <select id="up"><option value="auto">auto</option><option>Z</option><option>Y</option></select></label>
+    </section>
+    <section><h2>Point inspector</h2><div id="point">点一个可见点查看索引与原始坐标（米）。</div></section>
+    <section><h2>File</h2><div id="meta" style="font:12px ui-monospace,monospace;color:var(--muted)"></div></section>
+  </aside>
+</main>
+
+<footer>
+  <button id="play">▶</button>
+  <input id="timeline" class="timeline" type="range" min="0" max="0" step="1" value="0">
+  <span id="time"></span>
+  <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+  <label><input id="loop" type="checkbox" checked> Loop</label>
+  <label>FPS <input id="fps" type="number" min="1" max="240" step="0.01" style="width:7em"></label>
+</footer>
+
+<script type="module">
+import { loadNpz } from "./vendor/npz/npz.js";
+import { MotionScene, LAYERS } from "./vendor/npz/scene.js";
+
+const $ = (id) => document.getElementById(id);
+const stage = $("stage");
+const scene = new MotionScene(stage, (p) => {
+  $("point").textContent = p
+    ? `${LAYERS[p.key].label} · #${p.index}${p.valid ? "" : " (invalid)"}\n` +
+      `X ${p.xyz[0].toFixed(5)}  Y ${p.xyz[1].toFixed(5)}  Z ${p.xyz[2].toFixed(5)} m`
+    : "点一个可见点查看索引与原始坐标（米）。";
+});
+
+let bundle = null, frames = 0, fps = 30, frame = 0, playing = false, last = 0, acc = 0;
+
+function setStatus(msg, err = false) { const s = $("status"); s.textContent = msg; s.className = err ? "err" : ""; }
+
+async function refreshFiles() {
+  try {
+    const r = await fetch("/api/processing/outputs?limit=500");
+    const { outputs } = await r.json();
+    const npz = outputs.filter((o) => o.name.toLowerCase().endsWith(".npz"));
+    $("files").innerHTML = `<option value="">选择 npz 产物…</option>` +
+      npz.map((o) => `<option value="${o.path.replace(/"/g, "&quot;")}">${o.path}</option>`).join("");
+    if (!npz.length) setStatus("02_*/03_* 下暂无 .npz 产物", true);
+  } catch (e) { setStatus("产物列表读取失败：" + e.message, true); }
+}
+
+async function openFile(path) {
+  if (!path) return;
+  setStatus("读取中…");
+  try {
+    const r = await fetch("/api/processing/output-file?path=" + encodeURIComponent(path));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const buf = await r.arrayBuffer();
+    bundle = loadNpz(buf);
+    frames = bundle.frames; fps = bundle.fps;
+    scene.setUp(($("up").value === "auto" ? (bundle.upAxis || "Z") : $("up").value));
+    scene.setData(bundle);
+    $("timeline").max = String(frames - 1);
+    $("fps").value = String(Math.round(fps * 100) / 100);
+    buildLayers();
+    frame = 0; scene.setFrame(0); showTime();
+    setStatus(`已加载 ${path.split(/[\\/]/).pop()}`);
+    $("meta").textContent = `${frames} 帧 · ${Object.keys(bundle.arrays).join(", ")}`;
+  } catch (e) { setStatus("加载失败：" + e.message, true); }
+}
+
+function buildLayers() {
+  $("layers").innerHTML = Object.entries(LAYERS)
+    .filter(([key]) => (key === "mesh" ? bundle.arrays.vertices : bundle.arrays[key]))
+    .map(([key, v]) => `<label><input type="checkbox" data-layer="${key}" ${scene.layers.get(key)?.object.visible ? "checked" : ""}> ${v.label}</label>`)
+    .join("");
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (playing && frames) {
+    const dt = (now - last) / 1000; last = now; acc += dt * fps * Number($("speed").value);
+    while (acc >= 1) { acc -= 1; frame += 1; }
+    if (frame >= frames) { if ($("loop").checked) frame = 0; else { frame = frames - 1; playing = false; $("play").textContent = "▶"; } }
+    scene.setFrame(frame); $("timeline").value = String(frame); showTime();
+  }
+  scene.render();
+}
+function showTime() {
+  $("time").textContent = `${(frame / fps).toFixed(3)}s / ${((frames - 1) / fps).toFixed(3)}s · 帧 ${frame + 1}/${frames}`;
+}
+
+$("load").onclick = () => openFile($("path").value.trim() || $("files").value);
+$("files").onchange = () => { $("path").value = $("files").value; openFile($("files").value); };
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "❚❚" : "▶"; last = performance.now(); acc = 0; };
+$("timeline").oninput = (e) => { frame = Number(e.target.value); scene.setFrame(frame); showTime(); };
+$("fps").onchange = () => { const v = Number($("fps").value); if (v > 0) fps = v; showTime(); };
+$("opacity").oninput = (e) => scene.setOpacity(Number(e.target.value));
+$("psize").oninput = (e) => scene.setPointSize(Number(e.target.value));
+$("xray").onchange = (e) => scene.setXray(e.target.checked);
+$("follow").onchange = (e) => { scene.follow = e.target.checked; };
+$("up").onchange = () => scene.setUp(($("up").value === "auto" ? (bundle?.upAxis || "Z") : $("up").value));
+$("layers").onchange = (e) => { const k = e.target.dataset.layer; if (k && scene.layers.get(k)) scene.layers.get(k).object.visible = e.target.checked; };
+document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => scene.fit(b.dataset.view === "fit" ? undefined : b.dataset.view));
+addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.code === "Space") { e.preventDefault(); $("play").click(); }
+  if (e.code === "ArrowRight") { frame = Math.min(frames - 1, frame + 1); scene.setFrame(frame); $("timeline").value = String(frame); showTime(); }
+  if (e.code === "ArrowLeft") { frame = Math.max(0, frame - 1); scene.setFrame(frame); $("timeline").value = String(frame); showTime(); }
+  if (e.key.toLowerCase() === "f") scene.fit();
+});
+
+new ResizeObserver(() => scene.resize()).observe(stage);
+const q = new URLSearchParams(location.search).get("path");
+if (q) $("path").value = q;
+refreshFiles();
+if (q) openFile(q);
+showTime();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

@@ -380,7 +380,11 @@ class AppHandler(ProcessingHandler, dashboard.DashboardHandler):
             elif segments[0] == "pipeline-viewer":
                 self._policy = "viewer"
                 relative = segments[1:]
-                if relative != ["fbx_viewer.html"] and not (len(relative) >= 4 and relative[:2] == ["vendor", "three"] and Path(relative[-1]).suffix.lower() in ASSET_SUFFIXES):
+                allowed_page = relative in (["fbx_viewer.html"], ["npz_viewer.html"])
+                allowed_asset = (len(relative) >= 3 and relative[0] == "vendor"
+                                 and relative[1] in ("three", "npz")
+                                 and Path(relative[-1]).suffix.lower() in ASSET_SUFFIXES)
+                if not allowed_page and not allowed_asset:
                     raise APIError(404, "Unknown viewer asset")
                 self._asset(self.server.viewer_root, "/".join(relative))
             else:

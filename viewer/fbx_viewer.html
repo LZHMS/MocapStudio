@@ -323,7 +323,8 @@
 {
   "imports": {
     "three": "./vendor/three/build/three.module.js",
-    "three/addons/": "./vendor/three/jsm/"
+    "three/addons/": "./vendor/three/jsm/",
+    "fflate": "./vendor/three/jsm/libs/fflate.module.js"
   }
 }
 </script>
@@ -408,6 +409,20 @@ if (new URLSearchParams(location.search).get('embed') === '1') document.body.cla
       <div class="sec">
         <div class="row">
           <label class="an-switch">
+            <input type="checkbox" id="sw-smpl" checked disabled>
+            <span class="an-switch-handle"></span>
+          </label>
+          <span class="lbl">SMPL-H Mesh</span>
+        </div>
+        <div class="row">
+          <label class="an-switch">
+            <input type="checkbox" id="sw-smplmarkers" checked disabled>
+            <span class="an-switch-handle"></span>
+          </label>
+          <span class="lbl">SMPL-H Markers</span>
+        </div>
+        <div class="row">
+          <label class="an-switch">
             <input type="checkbox" id="sw-fbxmarkers" checked disabled>
             <span class="an-switch-handle"></span>
           </label>
@@ -473,6 +488,9 @@ let bonePairs = [];
 let allBones = [];
 let animDuration = 0;
 let boneCount = 0;
+let meshCount = 0;              // FBX 自带的网格数；叠加的 SMPL-H 人体会另加上去
+let infoUpFix = '';
+let infoSize = '';
 let infoText = 'No model loaded';
 let fname = '';
 let wireOn = false;
@@ -522,9 +540,11 @@ function clearModel() {
   mixer = null;
   model = null;
   boneCount = 0;
+  meshCount = 0;
   animDuration = 0;
   clearLabels();
   clearFBXMarkers();
+  clearSmpl();
 }
 
 function makeNameSprite(text) {
@@ -970,7 +990,7 @@ function loadFBX(buffer, filename) {
   fname = filename || '';
 
   boneCount = 0;
-  let meshCount = 0;
+  meshCount = 0;
   model.traverse(o => { if (o.isBone) boneCount++; if (o.isMesh) meshCount++; });
   fbxMarkerNodes = collectFBXMarkers(model);
 
@@ -1036,14 +1056,13 @@ function loadFBX(buffer, filename) {
     }
   });
 
-  const pair = (left, right) => right ? String(left).padEnd(22, ' ') + right : left;
-  infoText =
-    pair(`Mesh: ${meshCount}`, upFix ? `Up axis: ${upFix}` : '') + '\n' +
-    pair(`Marker nodes: ${fbxMarkerNodes.length}`, `Bones: ${boneCount}`) + '\n' +
-    (box ? `Size: ${sizeStr}` : '');
+  infoUpFix = upFix || '';
+  infoSize = box ? sizeStr : '';
+  composeInfo();
   loadStatus = 'ready';
   loadError = null;
   pushState();
+  loadSmplOverlay();
 }
 
 let scrubTimer = null;
@@ -1078,6 +1097,7 @@ window.viewerAPI = {
     }).catch(error => failLoad(error, generation));
   },
   loadUrl(name, displayName) {
+    lastLoadUrl = name || '';
     const filename = displayName || decodeURIComponent(name.split('/').pop().split('?')[0]);
     const generation = beginLoad(filename);
     fetchController = new AbortController();
@@ -1159,12 +1179,335 @@ addEventListener('pagehide', () => {
 });
 
 let lastTimeText = '';
+// ---------- SMPL-H 人体叠加层（DirtyMoCap npz：米 / Z-up，房间坐标系）----------
+// 与 FBX 共用同一套 up-axis 修正与重中心偏移，因此和骨架、marker 严格重合。
+let smpl = null;
+let smplWantOn = true;
+let smplMarkersOn = true;
+let lastLoadUrl = '';
+const SMPL_LAYER = 2;
+let smpls = [];              // 叠加层：单人 take 一个；MP take 每个 subject 一个，同时显示
+let smplLights = null;       // 共享的一套冷色灯光（只建一次，多人时不会被重复打光）
+
+function smplBasePath() {
+  try {
+    const u = new URL(lastLoadUrl, location.href);
+    const p = u.searchParams.get('path');
+    return p && /\.fbx$/i.test(p) ? p : null;
+  } catch (_) { return null; }
+}
+
+function smplSplit(p) {
+  const sep = p.lastIndexOf('\\') >= p.lastIndexOf('/') ? '\\' : '/';
+  const i = p.lastIndexOf(sep);
+  return { dir: i < 0 ? '' : p.slice(0, i), sep, stem: p.slice(i + 1).replace(/\.fbx$/i, '') };
+}
+
+// 多人（MP）FBX 里每个 subject 是一棵独立骨架。注意 three.js 的 FBXLoader 会把
+// 节点名里的 ":" 去掉（`sunjian:LKNE` -> `sunjianLKNE`），所以不能按冒号切分；
+// 这里改用最稳的结构特征：「有骨骼子节点的分组」= 该 subject 的骨架根。
+function smplSubjectPrefixes() {
+  const out = new Set();
+  if (model) model.traverse((o) => {
+    if (!o.name || o.isBone) return;
+    if ((o.children || []).some((c) => c.isBone)) out.add(o.name);
+  });
+  return Array.from(out).sort();
+}
+
+async function smplProbe(path) {
+  if (!path) return false;
+  try {
+    const r = await fetch('/api/processing/output-file?path=' + encodeURIComponent(path),
+      { headers: { Range: 'bytes=0-15' } });
+    return !!(r && (r.ok || r.status === 206));
+  } catch (_) { return false; }
+}
+
+// 这个 take 的叠加层候选：单人命名优先；没有就按 subject 前缀逐个找（MP 全部加载）。
+async function smplCandidates() {
+  const q = new URLSearchParams(location.search).get('smpl');
+  if (q) return [{ label: '', path: q }];
+  if (window.__smplPath) return [{ label: '', path: window.__smplPath }];
+  const base = smplBasePath();
+  if (!base) return [];
+  const { dir, sep, stem } = smplSplit(base);
+  const pick = async (prefix) => {
+    // 长 take（例如 MP 4676 帧）的完整 view npz 有 370 MB，浏览器加载会 OOM；
+    // 所以同名 lite（抽帧、只留要画的数组）优先。帧号是按片段时长比例映射的，
+    // 所以抽帧只影响时间分辨率，不会和骨架/marker 错位。
+    for (const suffix of ['_smplh_view_lite.npz', '_smplh_view.npz']) {
+      const p = dir + sep + prefix + suffix;
+      if (await smplProbe(p)) return p;
+    }
+    return null;
+  };
+  const exact = await pick(stem);
+  if (exact) return [{ label: '', path: exact }];
+  const found = [];
+  for (const actor of smplSubjectPrefixes()) {
+    const p = await pick(stem + '__' + actor);
+    if (p) found.push({ label: actor, path: p });
+  }
+  return found.slice(0, 6);          // 上限：一个 take 最多叠 6 个人体，避免内存爆掉
+}
+
+function ensureSmplLights() {
+  if (smplLights) return;
+  // 本场景是暖黄灯光+暖背景，同色会被照成青绿，所以给人体单独复制一套 5174 的灯光：
+  // 灯光只挂在 layer 2 上，人体 mesh 只用 layer 2，于是只有人体被这套冷色灯光照亮。
+  // 5174 的强度是在 ACES 色调映射下调的；这里渲染器没有色调映射，按约 0.5 倍取值避免过曝。
+  smplLights = [];
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x8895a4, 1.3);
+  const key = new THREE.DirectionalLight(0xffffff, 1.5);
+  key.position.set(3, 6, 5);
+  const fill = new THREE.DirectionalLight(0xbcd9ed, 0.8);   // 冷蓝补光：5174 里偏蓝正来自它
+  fill.position.set(-4, 2, -3);
+  for (const light of [hemi, key, fill]) { light.layers.set(SMPL_LAYER); scene.add(light); smplLights.push(light); }
+}
+
+// 信息面板：Mesh 计数把叠加的 SMPL-H 人体也算进去
+// （MP 这类 Vicon 导出 FBX 本身没有 mesh，但有 N 个拟合人体，只写 0 会误导）。
+function composeInfo() {
+  const pair = (left, right) => right ? String(left).padEnd(22, ' ') + right : left;
+  infoText =
+    pair(`Mesh: ${meshCount + smpls.length}`, infoUpFix ? `Up axis: ${infoUpFix}` : '') + '\n' +
+    pair(`Marker nodes: ${fbxMarkerNodes.length}`, `Bones: ${boneCount}`) + '\n' +
+    (infoSize ? `Size: ${infoSize}` : '') +
+    smpls.map((e) => `\nSMPL-H${e.label ? '[' + e.label + ']' : ''}: ${e.count} v / ${e.frames} f (${e.kind})`).join('');
+}
+
+function buildSmplEntry(bundle, label, path) {
+  const count = bundle.arrays.vertices.shape[1];
+  const geom = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setIndex(new THREE.BufferAttribute(bundle.arrays.faces.data, 1));
+  // 材质参数与 DirtyMoCap 查看器完全一致（0x75aaa8 / roughness .66 / metalness .02）。
+  const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({
+    color: 0x75aaa8, roughness: 0.66, metalness: 0.02, fog: false,
+    // 必须完全不透明：只要 transparent=true，四肢与躯干重叠处就会把后层混进来，
+    // 侧视时表现为条带状“透视裂纹”。所以关闭混合、写深度、只画正面。
+    side: THREE.FrontSide, transparent: false, opacity: 1.0, depthWrite: true }));
+  // 只用 layer 2：场景里的暖光（layer 0）照不到人体，避免被暖光染成青绿
+  mesh.layers.set(SMPL_LAYER);
+  const group = new THREE.Group();
+  group.scale.setScalar(100);            // npz 用米，FBX 场景按厘米
+  group.add(mesh);
+  // 拟合所用的 marker（与 5174 同一份数据），保证点一定贴在人体表面上
+  let pts = null, ptPos = null, ptIdx = null;
+  if (bundle.arrays.markers) {
+    const mc = bundle.arrays.markers.shape[1];
+    const pgeo = new THREE.BufferGeometry();
+    ptPos = new Float32Array(mc * 3);
+    ptIdx = new Uint32Array(mc);
+    pgeo.setAttribute('position', new THREE.BufferAttribute(ptPos, 3));
+    pts = new THREE.Points(pgeo, new THREE.PointsMaterial({
+      color: 0xe18b42, size: Math.max(sceneMaxDim * 0.005, 0.002) * 3,
+      sizeAttenuation: true, transparent: true, depthTest: false, depthWrite: false }));
+    pts.renderOrder = 3;
+    group.add(pts);
+  }
+  return { label, path, file: decodeURIComponent(String(path).split(/[\\/]/).pop()),
+           kind: /_smplh_view_lite\.npz$/i.test(String(path)) ? 'lite' : 'full',
+           bundle, group, mesh, geom, positions, count, pts, ptPos, ptIdx,
+           frames: bundle.frames, fps: bundle.fps || 30, hidden: false, frame: 0 };
+}
+
+async function loadSmplOverlay() {
+  clearSmpl();
+  const sw = document.getElementById('sw-smpl');
+  const cands = await smplCandidates();
+  if (!cands.length) { if (sw) sw.disabled = true; composeInfo(); return; }
+  const { loadNpz } = await import('./vendor/npz/npz.js');
+  // 多人 take：逐个取各自的拟合结果，全部同时显示（不是下拉切换）。
+  for (const c of cands) {
+    try {
+      const r = await fetch('/api/processing/output-file?path=' + encodeURIComponent(c.path));
+      if (!r.ok) continue;
+      const bundle = loadNpz(await r.arrayBuffer());
+      if (!bundle.arrays.vertices || !bundle.arrays.faces) continue;
+      smpls.push(buildSmplEntry(bundle, c.label, c.path));
+    } catch (e) { console.warn('SMPL-H overlay:', c.label || '', e.message); }
+  }
+  if (!smpls.length) { if (sw) sw.disabled = true; composeInfo(); return; }
+  camera.layers.enable(SMPL_LAYER);      // 相机要能看到 layer 2，否则人体不渲染
+  ensureSmplLights();
+  for (const e of smpls) {
+    scene.add(e.group);
+    syncSmplTransform(e);
+    updateSmplEntry(e, 0);
+    if (e.pts) { e.pts.visible = smplMarkersOn; }
+  }
+  // 复核拟合时默认只看「拟合身体 + 拟合 marker」：
+  // 这份 Vicon FBX 的手部骨骼在 three.js 里不会被驱动（实测它们任何时刻都等于第 1 帧位置），
+  // 叠在一起会造成“手部 marker 甩出去”的错觉，所以默认关掉 FBX 骨架与 FBX marker 图层。
+  fbxMarkerOn = false;
+  if (fbxMarkerPts) fbxMarkerPts.visible = false;
+  if (skeletonObj) skeletonObj.visible = false;
+  // 复选框与真实可见状态保持一致，否则开关显示与实际不符
+  for (const id of ['sw-skeleton', 'sw-joints', 'sw-fbxmarkers']) {
+    const el = document.getElementById(id);
+    if (el) el.checked = false;
+  }
+  if (sw) { sw.disabled = false; sw.checked = smplWantOn; }
+  const swMk = document.getElementById('sw-smplmarkers');
+  if (swMk && smpls.some((e) => e.pts)) { swMk.disabled = false; swMk.checked = smplMarkersOn; }
+  else if (swMk) { swMk.disabled = true; }
+  composeInfo();
+}
+
+function syncSmplTransform(e) {
+  if (!model) return;
+  e.group.quaternion.copy(model.quaternion);   // fixUpAxis 的旋转
+  e.group.position.copy(model.position);       // 重中心/落地偏移
+  e.group.updateMatrixWorld(true);
+}
+
+function clearSmpl() {
+  for (const e of smpls) {
+    scene.remove(e.group);
+    e.geom.dispose();
+    e.mesh.material.dispose();
+    if (e.pts) { e.pts.geometry.dispose(); e.pts.material.dispose(); }
+  }
+  smpls = [];
+  if (smplLights) {
+    for (const light of smplLights) { scene.remove(light); light.dispose?.(); }
+    smplLights = null;
+  }
+  for (const id of ['sw-smpl', 'sw-smplmarkers']) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = true;
+  }
+  composeInfo();
+}
+
+function updateSmplEntry(e, index) {
+  const t = Math.max(0, Math.min(e.frames - 1, index | 0));
+  const src = e.bundle.arrays.vertices.data;
+  const off = t * e.count * 3;
+  e.positions.set(src.subarray(off, off + e.count * 3));
+  e.geom.attributes.position.needsUpdate = true;
+  e.geom.computeVertexNormals();
+  e.geom.computeBoundingSphere();
+  if (e.pts) {
+    const mk = e.bundle.arrays.markers, vm = e.bundle.arrays.valid_mask;
+    const n = mk.shape[1], base = t * n * 3, mbase = t * n;
+    let vis = 0;
+    for (let i = 0; i < n; i++) {
+      if (vm && !vm.data[mbase + i]) continue;
+      e.ptPos[vis * 3] = mk.data[base + i * 3];
+      e.ptPos[vis * 3 + 1] = mk.data[base + i * 3 + 1];
+      e.ptPos[vis * 3 + 2] = mk.data[base + i * 3 + 2];
+      e.ptIdx[vis++] = i;
+    }
+    e.pts.geometry.setDrawRange(0, vis);
+    e.pts.geometry.attributes.position.needsUpdate = true;
+    e.pts.geometry.computeBoundingSphere();
+  }
+  e.frame = t;
+}
+
+function smplFrameOf(e) {
+  // mixer.time 是累加值（循环播放不重置），必须按片段时长取模后再映射帧号，
+  // 否则一圈之后帧号越界被钳在最后一帧，人体就“不动”了。
+  const t = mixer ? (animDuration > 0 ? mixer.time % animDuration : mixer.time) : 0;
+  const last = e.frames - 1;
+  // 按各自的 frames 比例映射，所以不同抽帧步长的身体也能落在同一片段时刻。
+  return last > 0 ? Math.round((t / Math.max(animDuration, 1e-6)) * last) : 0;
+}
+
+function updateSmplOverlay() {
+  if (!smpls.length) return;
+  for (const e of smpls) {
+    e.group.visible = smplWantOn && !e.hidden;
+    if (!e.group.visible) continue;
+    updateSmplEntry(e, smplFrameOf(e));
+    if (e.pts) e.pts.visible = smplMarkersOn;
+  }
+}
+
+function smplBbox(e) {
+  e.geom.computeBoundingBox();
+  const b = e.geom.boundingBox;
+  return { min: [b.min.x, b.min.y, b.min.z].map((v) => +v.toFixed(2)),
+           max: [b.max.x, b.max.y, b.max.z].map((v) => +v.toFixed(2)) };
+}
+
+function setSmplVisible(on) { smplWantOn = on; for (const e of smpls) e.group.visible = on && !e.hidden; }
+function setSmplMarkersVisible(on) {
+  smplMarkersOn = on;
+  for (const e of smpls) if (e.pts) e.pts.visible = on && smplWantOn && !e.hidden;
+}
+
+window.smplOverlayAPI = {
+  setSmplVisible, setMarkersVisible: setSmplMarkersVisible,
+  hasSmpl: () => smpls.length > 0, setPath: (p) => { window.__smplPath = p; }, reload: loadSmplOverlay,
+  // 多人 take：当前叠加的人体（label = subject 名），全部同时显示
+  subjects: () => smpls.map((e) => e.label),
+  files: () => smpls.map((e) => e.file),
+  bodies: () => smpls.map((e) => ({ label: e.label, file: e.file, kind: e.kind, frames: e.frames,
+                                    frame: e.frame, verts: e.count, visible: e.group.visible,
+                                    bbox: smplBbox(e) })),
+  // 临时只想看其中一个人时用 solo()；showAll() 恢复同时显示
+  solo: (label) => {
+    if (!smpls.some((e) => e.label === label)) return false;
+    for (const e of smpls) e.hidden = e.label !== label;
+    return true;
+  },
+  showAll: () => { for (const e of smpls) e.hidden = false; return true; },
+  // 骨架节点名（判断这个 take 是单人还是多人、前缀是什么）
+  nodeNames: () => { const out = []; if (model) model.traverse((o) => out.push(o.name)); return out.slice(0, 60); },
+  prefixes: () => smplSubjectPrefixes(),
+  // 供外部同步时间/自检：probe() 返回当前帧（第一个/唯一一个）人体包围盒，bodies() 返回全部
+  setTime: (t) => { if (mixer) mixer.time = t; updateSmplOverlay(); },
+  probe: () => smpls.length ? {
+    label: smpls[0].label, file: smpls[0].file, frames: smpls[0].frames, dur: animDuration,
+    bbox: smplBbox(smpls[0]),
+  } : null,
+  // 页内实测：某个身体的拟合 marker 与 FBX marker 节点（经同一变换）在该帧的最近距离统计
+  alignReport: (label) => {
+    const e = smpls.find((x) => x.label === label) || smpls[0];
+    if (!e || !e.pts) return null;
+    e.group.updateMatrixWorld(true);
+    const mk = e.bundle.arrays.markers, vm = e.bundle.arrays.valid_mask;
+    const f = e.frame ?? smplFrameOf(e);
+    const n = mk.shape[1], base = f * n * 3;
+    const npz = [];
+    for (let i = 0; i < n; i++) {
+      if (vm && !vm.data[f * n + i]) continue;
+      npz.push(new THREE.Vector3(mk.data[base + i * 3] * 100, mk.data[base + i * 3 + 1] * 100,
+        mk.data[base + i * 3 + 2] * 100).applyMatrix4(e.group.matrixWorld));
+    }
+    const nodes = e.label ? fbxMarkerNodes.filter((nd) => nd.name.startsWith(e.label)) : fbxMarkerNodes;
+    const pairsList = nodes.map((node) => {
+      const w = node.getWorldPosition(new THREE.Vector3());
+      let bd = Infinity;
+      for (const v of npz) { const d = w.distanceTo(v); if (d < bd) bd = d; }
+      return { name: node.name, d: bd };
+    });
+    pairsList.sort((a, b) => b.d - a.d);
+    const ds = pairsList.map((p) => p.d);
+    const mean = ds.reduce((s, v) => s + v, 0) / Math.max(ds.length, 1);
+    return { subject: e.label, frame: f + 1, count: ds.length,
+      mean_cm: +(mean / 100).toFixed(2), max_cm: +((ds[0] || 0) / 100).toFixed(2),
+      worst: pairsList.slice(0, 6).map((p) => `${p.name}:${(p.d / 100).toFixed(1)}cm`) };
+  },
+};
+
+const _swSmpl = document.getElementById('sw-smpl');
+if (_swSmpl) _swSmpl.addEventListener('change', () => setSmplVisible(_swSmpl.checked));
+const _swSmplMk = document.getElementById('sw-smplmarkers');
+if (_swSmplMk) _swSmplMk.addEventListener('change', () => setSmplMarkersVisible(_swSmplMk.checked));
+
 function animate() {
   requestAnimationFrame(animate);
   const dt = clock.getDelta();
   if (mixer && playing) mixer.update(dt * speed);
   if (skeletonObj && skeletonObj.visible) updateSkeleton();
   updateFBXMarkers();
+  updateSmplOverlay();
   updateSubjectLabels();
   if (mixer && animDuration > 0) {
     const t = mixer.time % animDuration;

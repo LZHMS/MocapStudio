@@ -786,27 +786,41 @@ export default function Processing() {
     const fbxSegs = useMemo(() => (fbxFiles || [])
         .filter((entry) => /\.fbx$/i.test(entry.name))
         .map((entry) => ({ entry, segs: relSegments(entry.path) })), [fbxFiles, config]);
+    // 目录级联与文件下拉改为「按目录列取」：逐级用 /tree 取真实子目录，
+    // 不再依赖「最近 N 条产物」列表（否则旧 take 的 fbx 会被新产物挤出列表）。
+    const viewerDirKey = useCallback((segs: string[]) => [rootPath, ...segs].filter(Boolean).join('\\'), [rootPath]);
     const cascade = useMemo(() => {
         const levels: { depth: number; options: string[] }[] = [];
-        let d = 0;
-        while (d <= chain.length) {
-            const prefix = chain.slice(0, d);
-            const opts = new Set<string>();
-            for (const item of fbxSegs) {
-                if (item.segs.length <= d + 1) continue;
-                if (prefix.every((c, i) => item.segs[i] === c)) opts.add(item.segs[d]);
-            }
-            if (!opts.size) break;
-            levels.push({ depth: d, options: [...opts].sort() });
+        for (let d = 0; d <= chain.length; d += 1) {
+            const node = treeData[viewerDirKey(chain.slice(0, d))];
+            if (!node) break;
+            const opts = node.entries.filter((entry) => entry.kind === 'dir').map((entry) => entry.name).sort();
+            if (!opts.length) break;
+            levels.push({ depth: d, options: opts });
             if (chain.length <= d) break;
-            d += 1;
+            if (!opts.includes(chain[d])) break;
         }
         return levels;
-    }, [fbxSegs, chain]);
-    const fileOptions = useMemo(() => fbxSegs
-        .filter((item) => item.segs.length === chain.length + 1 && chain.every((c, i) => item.segs[i] === c))
-        .map((item) => item.entry)
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true })), [fbxSegs, chain]);
+    }, [treeData, chain, viewerDirKey]);
+    const fileOptions = useMemo(() => {
+        const node = treeData[viewerDirKey(chain)];
+        if (!node) return [];
+        type TreeFileEntry = Exclude<TreeResult["entries"][number], { kind: "dir" }>;
+        return (node.entries.filter((entry) => entry.kind !== "dir") as TreeFileEntry[])
+            .filter((entry) => /\.fbx$/i.test(entry.name))
+            .map((entry) => ({ name: entry.name, path: entry.path, kind: entry.kind,
+                size_bytes: entry.size_bytes, modified_at: entry.modified_at, deletable: entry.deletable ?? false }))
+            .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+    }, [treeData, chain, viewerDirKey]);
+
+    useEffect(() => {
+        if (view !== 'viewer') return;
+        if (!rootPath) { loadTree(null); return; }
+        for (let d = 0; d <= chain.length; d += 1) {
+            const key = viewerDirKey(chain.slice(0, d));
+            if (key && !treeData[key] && !treeBusy[key]) loadTree(key);
+        }
+    }, [view, chain, rootPath, treeData, treeBusy, loadTree, viewerDirKey]);
 
     function loadOutputs() {
         processingApi.outputs(100).then((result) => setFbxFiles(result.outputs)).catch(() => setFbxFiles([]));
@@ -1313,8 +1327,8 @@ export default function Processing() {
                 <button className="btn ghost" type="button" disabled={!viewerSource} onClick={() => { setViewerSource(''); setCurrentPath(''); }}>卸载场景</button>
                 {currentPath && <span className="hint mono viewer-path-label" title={currentPath}>{currentPath.replace(/^[A-Za-z]:[\\/]/, '')}</span>}
             </div>
-            {fbxFiles === null && <p role="status" className="hint">扫描 02_processed / 03_exports 产出…</p>}
-            {fbxFiles && !fbxSegs.length && !currentPath && <p className="wb-empty">结果目录中暂无 FBX 文件；运行完成后的可用版本会出现在这里。</p>}
+            {view === 'viewer' && !!chain.length && !fileOptions.length && treeBusy[viewerDirKey(chain)] && <p role="status" className="hint">列取目录…</p>}
+            {view === 'viewer' && !cascade.length && !currentPath && <p className="wb-empty">结果目录中暂无 FBX 目录；运行完成后的可用版本会出现在这里。</p>}
             {viewerLoading && <p role="status" className="hint">正在加载；FBX 下载、解析与错误由查看器内部显示。</p>}
             {viewerError && <p className="callout" role="alert">{viewerError}</p>}
             {viewerSource ? <iframe key={viewerSource} className="viewer-frame viewer-frame-page" title="FBX 查看器"
