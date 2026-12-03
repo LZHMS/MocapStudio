@@ -1236,7 +1236,8 @@ async function smplCandidates() {
     // 长 take（例如 MP 4676 帧）的完整 view npz 有 370 MB，浏览器加载会 OOM；
     // 所以同名 lite（抽帧、只留要画的数组）优先。帧号是按片段时长比例映射的，
     // 所以抽帧只影响时间分辨率，不会和骨架/marker 错位。
-    for (const suffix of ['_smplh_view_lite.npz', '_smplh_view.npz']) {
+    // `_smplh.npz` 是 DirtyMoCap 拟合产物的标准命名（<take>_<演员>_smplh.npz）。
+    for (const suffix of ['_smplh_view_lite.npz', '_smplh_view.npz', '_smplh.npz']) {
       const p = dir + sep + prefix + suffix;
       if (await smplProbe(p)) return p;
     }
@@ -1246,7 +1247,7 @@ async function smplCandidates() {
   if (exact) return [{ label: '', path: exact }];
   const found = [];
   for (const actor of smplSubjectPrefixes()) {
-    const p = await pick(stem + '__' + actor);
+    const p = await pick(stem + '__' + actor) || await pick(stem + '_' + actor);
     if (p) found.push({ label: actor, path: p });
   }
   return found.slice(0, 6);          // 上限：一个 take 最多叠 6 个人体，避免内存爆掉
